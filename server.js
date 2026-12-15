@@ -19,13 +19,32 @@ const defaults = {
   },
   contacts: [],
 };
-const load = () => {
-  try { if (fs.existsSync(DB)) return { ...structuredClone(defaults), ...JSON.parse(fs.readFileSync(DB, 'utf8')) }; }
+// Storage: Vercel Blob when BLOB_READ_WRITE_TOKEN is set (persistent, shared across serverless
+// instances), otherwise a local JSON file.
+const USE_BLOB = !!process.env.BLOB_READ_WRITE_TOKEN;
+const BLOB_KEY = 'mailflow/data.json';
+const withDefaults = (d) => ({ ...structuredClone(defaults), ...d });
+const loadFile = () => {
+  try { if (fs.existsSync(DB)) return withDefaults(JSON.parse(fs.readFileSync(DB, 'utf8'))); }
   catch (e) { console.error('Could not read', DB, '-', e.message); }
   return structuredClone(defaults);
 };
-const save = (d) => { try { fs.writeFileSync(DB, JSON.stringify(d, null, 2)); } catch (e) { console.error('Could not save data:', e.message); } };
-let db = load();
+async function load() {
+  if (!USE_BLOB) return loadFile();
+  const { get } = require('@vercel/blob');
+  const r = await get(BLOB_KEY, { access: 'private', useCache: false });
+  if (!r || r.statusCode !== 200) return structuredClone(defaults);
+  return withDefaults(JSON.parse(await new Response(r.stream).text()));
+}
+async function save(d) {
+  if (USE_BLOB) {
+    const { put } = require('@vercel/blob');
+    await put(BLOB_KEY, JSON.stringify(d), { access: 'private', addRandomSuffix: false, allowOverwrite: true, contentType: 'application/json', cacheControlMaxAge: 60 });
+    return;
+  }
+  try { fs.writeFileSync(DB, JSON.stringify(d, null, 2)); } catch (e) { console.error('Could not save data:', e.message); }
+}
+let db = USE_BLOB ? structuredClone(defaults) : loadFile();
 
 const transporter = nodemailer.createTransport({
   host: SMTP_HOST, port: +SMTP_PORT, secure: +SMTP_PORT === 465,
@@ -79,36 +98,44 @@ async function doCheckReplies() {
       }
     }
   } finally { lock.release(); await client.logout().catch(() => {}); }
-  if (found) save(db);
+  if (found) await save(db);
   return found;
 }
 
 const app = express();
 app.use(express.json());
+// With Blob storage, refresh state from the store on every API request (other instances may have written).
+app.use('/api', (req, res, next) => {
+  if (!USE_BLOB) return next();
+  load().then((d) => { db = d; next(); }).catch((e) => { console.error(e); res.status(500).json({ error: 'Storage error: ' + e.message }); });
+});
 const PUBLIC = path.join(__dirname, 'public');
 app.use(express.static(PUBLIC));
 app.get('/', (req, res) => res.sendFile(path.join(PUBLIC, 'index.html')));
-const wrap = (fn) => (req, res) => Promise.resolve().then(() => {
+const safe = (fn) => (req, res) => Promise.resolve().then(() => fn(req, res))
+  .catch((e) => { console.error(e); res.status(500).json({ error: e.message }); });
+// Handlers that send/receive mail also need credentials.
+const wrap = (fn) => safe((req, res) => {
   if (!EMAIL_USER || !EMAIL_PASS) throw new Error('Server is missing EMAIL_USER / EMAIL_PASS environment variables.');
   return fn(req, res);
-}).catch((e) => { console.error(e); res.status(500).json({ error: e.message }); });
+});
 
 app.get('/api/state', (req, res) => res.json({ ...db, sender: EMAIL_USER }));
 
-app.put('/api/templates', (req, res) => {
+app.put('/api/templates', safe(async (req, res) => {
   const t = req.body || {};
   const ok = ['initial', 'followup'].every((k) => t[k] && typeof t[k].subject === 'string' && typeof t[k].body === 'string');
   if (!ok) return res.status(400).json({ error: 'Invalid drafts.' });
   db.templates = { initial: { subject: t.initial.subject, body: t.initial.body }, followup: { subject: t.followup.subject, body: t.followup.body } };
-  save(db); res.json({ ok: true });
-});
+  await save(db); res.json({ ok: true });
+}));
 
 app.post('/api/send', wrap(async (req, res) => {
   const email = (req.body.email || '').trim();
   if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) return res.status(400).json({ error: 'Enter a valid email address.' });
   const contact = { id: crypto.randomUUID(), email, name: (req.body.name || '').trim() || nameFromEmail(email), messageIds: [], sentAt: null, followupAt: null, repliedAt: null };
   contact.sentAt = await sendMail(contact, 'initial');
-  db.contacts.unshift(contact); save(db);
+  db.contacts.unshift(contact); await save(db);
   res.json(contact);
 }));
 
@@ -116,13 +143,13 @@ app.post('/api/followup/:id', wrap(async (req, res) => {
   const c = db.contacts.find((x) => x.id === req.params.id);
   if (!c) return res.status(404).json({ error: 'Contact not found.' });
   if (c.repliedAt) return res.status(400).json({ error: 'They already replied.' });
-  c.followupAt = await sendMail(c, 'followup'); save(db);
+  c.followupAt = await sendMail(c, 'followup'); await save(db);
   res.json(c);
 }));
 
 app.post('/api/check-replies', wrap(async (req, res) => res.json({ newReplies: await checkReplies(), contacts: db.contacts })));
 
-app.delete('/api/contacts/:id', (req, res) => { db.contacts = db.contacts.filter((c) => c.id !== req.params.id); save(db); res.json({ ok: true }); });
+app.delete('/api/contacts/:id', safe(async (req, res) => { db.contacts = db.contacts.filter((c) => c.id !== req.params.id); await save(db); res.json({ ok: true }); }));
 
 if (!EMAIL_USER || !EMAIL_PASS) {
   console.error('Missing EMAIL_USER / EMAIL_PASS. Copy .env.example to .env (or set them in Vercel project settings).');
