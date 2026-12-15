@@ -7,7 +7,9 @@ const crypto = require('crypto');
 
 const { EMAIL_USER, EMAIL_PASS, FROM_NAME = '', SMTP_HOST = 'smtp.gmail.com', SMTP_PORT = 465,
   IMAP_HOST = 'imap.gmail.com', IMAP_PORT = 993, PORT = 3000 } = process.env;
-const DB = 'data.json';
+const ON_VERCEL = !!process.env.VERCEL;
+// Vercel's filesystem is read-only except /tmp (ephemeral: data may reset between cold starts).
+const DB = process.env.DB_PATH || (ON_VERCEL ? '/tmp/data.json' : 'data.json');
 
 const defaults = {
   templates: {
@@ -16,8 +18,12 @@ const defaults = {
   },
   contacts: [],
 };
-const load = () => (fs.existsSync(DB) ? JSON.parse(fs.readFileSync(DB, 'utf8')) : structuredClone(defaults));
-const save = (d) => fs.writeFileSync(DB, JSON.stringify(d, null, 2));
+const load = () => {
+  try { if (fs.existsSync(DB)) return { ...structuredClone(defaults), ...JSON.parse(fs.readFileSync(DB, 'utf8')) }; }
+  catch (e) { console.error('Could not read', DB, '-', e.message); }
+  return structuredClone(defaults);
+};
+const save = (d) => { try { fs.writeFileSync(DB, JSON.stringify(d, null, 2)); } catch (e) { console.error('Could not save data:', e.message); } };
 let db = load();
 
 const transporter = nodemailer.createTransport({
@@ -25,7 +31,8 @@ const transporter = nodemailer.createTransport({
   auth: { user: EMAIL_USER, pass: EMAIL_PASS },
 });
 
-const fill = (t, c) => t.replace(/{{\s*name\s*}}/g, c.name || 'there').replace(/{{\s*email\s*}}/g, c.email);
+// Function replacers so '$' sequences in names/emails are not treated as replacement patterns.
+const fill = (t, c) => String(t || '').replace(/{{\s*name\s*}}/g, () => c.name || 'there').replace(/{{\s*email\s*}}/g, () => c.email);
 const nameFromEmail = (e) => e.split('@')[0].replace(/[._-]+/g, ' ').replace(/\b\w/g, (m) => m.toUpperCase());
 
 async function sendMail(contact, kind) {
@@ -35,7 +42,7 @@ async function sendMail(contact, kind) {
     from: FROM_NAME ? `"${FROM_NAME}" <${EMAIL_USER}>` : EMAIL_USER,
     to: contact.email, subject: fill(tpl.subject, contact), text: fill(tpl.body, contact), messageId: id,
   };
-  if (kind === 'followup') { // keep it in the same thread
+  if (kind === 'followup' && contact.messageIds.length) { // keep it in the same thread
     opts.inReplyTo = contact.messageIds[0];
     opts.references = contact.messageIds.join(' ');
   }
@@ -44,11 +51,18 @@ async function sendMail(contact, kind) {
   return new Date().toISOString();
 }
 
-async function checkReplies() {
+let checking = null;
+async function checkReplies() { // single-flight: the timer and the button must not overlap
+  if (!checking) checking = doCheckReplies().finally(() => { checking = null; });
+  return checking;
+}
+
+async function doCheckReplies() {
   const waiting = db.contacts.filter((c) => !c.repliedAt && c.sentAt);
   if (!waiting.length) return 0;
   const client = new ImapFlow({ host: IMAP_HOST, port: +IMAP_PORT, secure: true, auth: { user: EMAIL_USER, pass: EMAIL_PASS }, logger: false });
   let found = 0;
+  client.on('error', (e) => console.error('IMAP error:', e.message));
   await client.connect();
   const lock = await client.getMailboxLock('INBOX');
   try {
@@ -63,7 +77,7 @@ async function checkReplies() {
         if (threaded || fromThem) { c.repliedAt = new Date(msg.envelope.date).toISOString(); found++; }
       }
     }
-  } finally { lock.release(); await client.logout(); }
+  } finally { lock.release(); await client.logout().catch(() => {}); }
   if (found) save(db);
   return found;
 }
@@ -71,11 +85,20 @@ async function checkReplies() {
 const app = express();
 app.use(express.json());
 app.use(express.static('public'));
-const wrap = (fn) => (req, res) => fn(req, res).catch((e) => { console.error(e); res.status(500).json({ error: e.message }); });
+const wrap = (fn) => (req, res) => Promise.resolve().then(() => {
+  if (!EMAIL_USER || !EMAIL_PASS) throw new Error('Server is missing EMAIL_USER / EMAIL_PASS environment variables.');
+  return fn(req, res);
+}).catch((e) => { console.error(e); res.status(500).json({ error: e.message }); });
 
 app.get('/api/state', (req, res) => res.json({ ...db, sender: EMAIL_USER }));
 
-app.put('/api/templates', (req, res) => { db.templates = req.body; save(db); res.json({ ok: true }); });
+app.put('/api/templates', (req, res) => {
+  const t = req.body || {};
+  const ok = ['initial', 'followup'].every((k) => t[k] && typeof t[k].subject === 'string' && typeof t[k].body === 'string');
+  if (!ok) return res.status(400).json({ error: 'Invalid drafts.' });
+  db.templates = { initial: { subject: t.initial.subject, body: t.initial.body }, followup: { subject: t.followup.subject, body: t.followup.body } };
+  save(db); res.json({ ok: true });
+});
 
 app.post('/api/send', wrap(async (req, res) => {
   const email = (req.body.email || '').trim();
@@ -98,6 +121,12 @@ app.post('/api/check-replies', wrap(async (req, res) => res.json({ newReplies: a
 
 app.delete('/api/contacts/:id', (req, res) => { db.contacts = db.contacts.filter((c) => c.id !== req.params.id); save(db); res.json({ ok: true }); });
 
-if (!EMAIL_USER || !EMAIL_PASS) { console.error('Missing EMAIL_USER / EMAIL_PASS. Copy .env.example to .env first.'); process.exit(1); }
-setInterval(() => checkReplies().catch((e) => console.error('Reply check failed:', e.message)), 2 * 60 * 1000);
-app.listen(PORT, () => console.log(`MailFlow running at http://localhost:${PORT}`));
+if (!EMAIL_USER || !EMAIL_PASS) {
+  console.error('Missing EMAIL_USER / EMAIL_PASS. Copy .env.example to .env (or set them in Vercel project settings).');
+  if (!ON_VERCEL) process.exit(1);
+}
+module.exports = app;
+if (require.main === module) { // local run; on Vercel the app is exported and the frontend polls for replies
+  setInterval(() => checkReplies().catch((e) => console.error('Reply check failed:', e.message)), 2 * 60 * 1000);
+  app.listen(PORT, () => console.log(`MailFlow running at http://localhost:${PORT}`));
+}

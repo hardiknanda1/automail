@@ -120,7 +120,7 @@ $('tableWrap').onclick = async (e) => {
   if (fu) { e.target.disabled = true; say('Sending follow-up…');
     try { const c = await api('/api/followup/' + fu, 'POST'); state.contacts = state.contacts.map((x) => x.id === fu ? c : x); say('Follow-up sent.'); }
     catch (err) { say(err.message, true); } render(); }
-  if (del) { await api('/api/contacts/' + del, 'DELETE'); state.contacts = state.contacts.filter((x) => x.id !== del); render(); }
+  if (del) { try { await api('/api/contacts/' + del, 'DELETE'); state.contacts = state.contacts.filter((x) => x.id !== del); render(); } catch (err) { say(err.message, true); } }
 };
 
 $('sendBtn').onclick = async () => {
@@ -141,20 +141,22 @@ $('checkBtn').onclick = async () => {
 
 $('saveBtn').onclick = async () => {
   state.templates = { initial: { subject: $('iSub').value, body: $('iBody').value }, followup: { subject: $('fSub').value, body: $('fBody').value } };
-  await api('/api/templates', 'PUT', state.templates);
-  $('saveMsg').textContent = 'Drafts saved.'; setTimeout(() => $('saveMsg').textContent = '', 2500);
+  try { await api('/api/templates', 'PUT', state.templates); $('saveMsg').textContent = 'Drafts saved.'; }
+  catch (err) { $('saveMsg').textContent = 'Could not save: ' + err.message; }
+  setTimeout(() => $('saveMsg').textContent = '', 2500);
 };
 
 async function init() {
-  state = await api('/api/state');
-  $('sender').textContent = 'Sending from ' + state.sender;
+  try { state = await api('/api/state'); } catch (err) { say('Could not load: ' + err.message, true); return; }
+  $('sender').textContent = state.sender ? 'Sending from ' + state.sender : 'Sender not configured';
   const t = state.templates;
   $('iSub').value = t.initial.subject; $('iBody').value = t.initial.body;
   $('fSub').value = t.followup.subject; $('fBody').value = t.followup.body;
   render();
 }
 init();
-setInterval(async () => { try { state.contacts = (await api('/api/state')).contacts; render(); } catch {} }, 60000);
+// Reply checks run from the page so they also work on serverless hosting (no background timers).
+setInterval(async () => { try { state.contacts = (await api('/api/check-replies', 'POST')).contacts; render(); } catch {} }, 120000);
 </script>
 </body>
 </html>
