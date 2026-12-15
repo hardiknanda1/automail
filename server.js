@@ -4,6 +4,7 @@ const nodemailer = require('nodemailer');
 const { ImapFlow } = require('imapflow');
 const fs = require('fs');
 const crypto = require('crypto');
+const path = require('path');
 
 const { EMAIL_USER, EMAIL_PASS, FROM_NAME = '', SMTP_HOST = 'smtp.gmail.com', SMTP_PORT = 465,
   IMAP_HOST = 'imap.gmail.com', IMAP_PORT = 993, PORT = 3000 } = process.env;
@@ -84,7 +85,9 @@ async function doCheckReplies() {
 
 const app = express();
 app.use(express.json());
-app.use(express.static('public'));
+const PUBLIC = path.join(__dirname, 'public');
+app.use(express.static(PUBLIC));
+app.get('/', (req, res) => res.sendFile(path.join(PUBLIC, 'index.html')));
 const wrap = (fn) => (req, res) => Promise.resolve().then(() => {
   if (!EMAIL_USER || !EMAIL_PASS) throw new Error('Server is missing EMAIL_USER / EMAIL_PASS environment variables.');
   return fn(req, res);
